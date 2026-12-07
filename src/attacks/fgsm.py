@@ -6,7 +6,6 @@ from typing import Optional
 
 import torch
 import torch.nn.functional as F
-import torchattacks
 
 from src.attacks import registry
 from src.domains import AttackDomain, WaveformDomain
@@ -33,9 +32,3 @@ def fgsm_attack(
 
     ## Wykonujemy krok przeciwny do gradientu i ograniczamy zmianę do budżetu epsilon.
     return domain.project_linf(x - epsilon * gradient.sign(), x, epsilon).detach()
-
-
-def fgsm_torchattacks(model, x, labels, epsilon, target_label: int) -> torch.Tensor:
-    ## Gotowa implemetacja ataku z TorchAttacks.
-    ## Skala wejścia [0, 1] jest dwukrotnie mniejsza niż [-1, 1], dlatego epsilon też dzielimy przez 2, reszta działa tak samo.
-    return registry.run_torchattacks(lambda m: torchattacks.FGSM(m, eps=epsilon / 2), model, x, labels, target_label)

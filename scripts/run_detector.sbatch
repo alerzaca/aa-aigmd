@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 #SBATCH --cpus-per-task=1
 #SBATCH --mem=24G
-#SBATCH --time=1:00:00
-#SBATCH --account=plgregevgauss-gpu-a100
+#SBATCH --time=24:00:00
+#SBATCH --account=plgadvmus-gpu-a100
 #SBATCH --partition=plgrid-gpu-a100
 #SBATCH --output=logs/%x_%j.out
 #SBATCH --error=logs/%x_%j.err

@@ -90,10 +90,7 @@ def make_windows(waveform: torch.Tensor, target_count: int, canonical: int) -> l
 def score_windows(detector, file_name: str, cohort: str, baseline_score: float) -> tuple[list[dict], torch.Tensor, int, float]:
     ## Zwróć wyniki wszystkich okien, dokładny wycinek baseline oraz różnicę replayu.
     audio, sample_rate = load_audio(str(DATA / file_name), target_sr=detector.meta.sample_rate)
-    if sample_rate != 16000:
-        raise RuntimeError(f"Expected 16000 Hz for {file_name}; got {sample_rate}")
-
-    target_count = int(TARGET_SECONDS * sample_rate)
+    target_count = detector.meta.max_len_samples
     canonical = canonical_start(audio.numel(), target_count)
     windows = make_windows(audio, target_count, canonical)
     records: list[dict] = []
@@ -101,36 +98,23 @@ def score_windows(detector, file_name: str, cohort: str, baseline_score: float) 
     logits: list[float] = []
 
     with torch.inference_mode():
-        for offset in range(0, len(windows), 32):
-            batch_windows = windows[offset : offset + 32]
-            ## AmplitudeToDB(top_db) dzieli próg między elementami batcha 3D.
-            ## Frontend liczony osobno dla każdego okna zachowuje semantykę baseline.
-            features = torch.cat(
-                [
-                    detector.extract_mel_features(window.unsqueeze(0))
-                    for _, window, _ in batch_windows
-                ]
+        for start, window, is_canonical in windows:
+            output = detector(window.unsqueeze(0))[0, detector.meta.fake_label_idx]
+            logit = output.item()
+            probability = torch.sigmoid(output).item()
+            probabilities.append(probability)
+            logits.append(logit)
+            records.append(
+                {
+                    "file": file_name,
+                    "cohort": cohort,
+                    "baseline_p_fake": baseline_score,
+                    "start_seconds": start / sample_rate,
+                    "is_baseline_crop": is_canonical,
+                    "logit": logit,
+                    "p_fake": probability,
+                }
             )
-            output = detector.predict_mel_features(features)
-            batch_logits = output[:, detector.meta.fake_label_idx]
-            batch_probabilities = torch.sigmoid(batch_logits)
-
-            for (start, _, is_canonical), logit, probability in zip(
-                batch_windows, batch_logits.tolist(), batch_probabilities.tolist()
-            ):
-                probabilities.append(float(probability))
-                logits.append(float(logit))
-                records.append(
-                    {
-                        "file": file_name,
-                        "cohort": cohort,
-                        "baseline_p_fake": baseline_score,
-                        "start_seconds": start / sample_rate,
-                        "is_baseline_crop": is_canonical,
-                        "logit": float(logit),
-                        "p_fake": float(probability),
-                    }
-                )
 
     if sum(record["is_baseline_crop"] for record in records) != 1:
         raise RuntimeError(f"Expected one baseline crop for {file_name}")

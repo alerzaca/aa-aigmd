@@ -501,12 +501,14 @@ def run_attack_sweep(
                         str(clean_path),
                         clean_output[0].detach().cpu().numpy(),
                         sample_rate,
+                        subtype="FLOAT",
                     )
                 output_path.parent.mkdir(parents=True, exist_ok=True)
                 sf.write(
                     str(output_path),
                     adversarial_waveform[0].detach().cpu().numpy(),
                     sample_rate,
+                    subtype="FLOAT",
                 )
                 _append_csv_row(metrics_path, row, attack_columns)
                 completed_attempts.add(key)

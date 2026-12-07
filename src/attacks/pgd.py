@@ -6,7 +6,6 @@ from typing import Optional
 
 import torch
 import torch.nn.functional as F
-import torchattacks
 
 from src.attacks import registry
 from src.domains import AttackDomain, WaveformDomain
@@ -47,10 +46,3 @@ def pgd_attack(
         adversarial = domain.project_linf(adversarial - alpha * gradient.sign(), original, epsilon)
 
     return adversarial.detach()
-
-
-def pgd_torchattacks(model, x, labels, epsilon, alpha, steps, target_label: int) -> torch.Tensor:
-    ## Gotowa implemetacja ataku z TorchAttacks.
-    ## Skala wejścia [0, 1] jest dwukrotnie mniejsza niż [-1, 1], dlatego dzielimy przez 2 zarówno epsilon, jak i rozmiar kroku alpha.
-    build = lambda m: torchattacks.PGD(m, eps=epsilon / 2, alpha=alpha / 2, steps=steps)
-    return registry.run_torchattacks(build, model, x, labels, target_label)

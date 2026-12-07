@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import sys
 from typing import Optional
 
 import librosa
@@ -11,17 +12,23 @@ import torchaudio
 
 
 def load_audio(path: str, target_sr: Optional[int] = None) -> tuple[torch.Tensor, int]:
+    ## Load at the original rate and warn if it differs from the detector's default rate
     ## Decode and average channels to mono
     waveform, sample_rate = librosa.load(path, sr=None, mono=True)
 
-    ## Resample explicitly, so every detector receives its configured sample rate.
     if target_sr is not None and target_sr != sample_rate:
-        audio = torch.from_numpy(waveform).unsqueeze(0)
-        audio = torchaudio.functional.resample(audio, sample_rate, target_sr)
-        waveform = audio.squeeze(0).numpy()
-        sample_rate = target_sr
+        print(
+            f"WARNING: {path} has sample rate {sample_rate} Hz, but the detector expects {target_sr} Hz. Processing without resampling.",
+            file=sys.stderr,
+            flush=True,
+        )
 
     return torch.from_numpy(waveform).float(), sample_rate
+
+
+def resample_audio(waveform: torch.Tensor, sample_rate: int, target_sr: int) -> torch.Tensor:
+    ## Explicitly resample a waveform when preparing a different dataset.
+    return torchaudio.functional.resample(waveform, sample_rate, target_sr)
 
 
 def normalize_std(waveform: torch.Tensor, eps: float = 1e-6) -> torch.Tensor:

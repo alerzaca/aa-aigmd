@@ -26,7 +26,6 @@ RUN = ROOT / "results" / "sonics" / "sonics_baseline_2"
 BASELINE = RUN / "waveform" / "baseline.csv"
 DATA = ROOT / "data" / "fake" / "sonics"
 OUTPUT = RUN / "analysis" / "all_files"
-BATCH_SIZE = 32
 CHECKPOINT_EVERY_FILES = 25
 REPLAY_TOLERANCE = 1e-4
 
@@ -83,21 +82,9 @@ def read_baseline() -> pd.DataFrame:
     return frame
 
 
-def extract_batch_features(detector, waveforms: torch.Tensor) -> torch.Tensor:
-    ## Próg normalizacji chroni przed dzieleniem przez zero dla cichych wycinków.
-    extractor = detector.model.ft_extractor
-    normalized = waveforms / waveforms.std(dim=-1, correction=0, keepdim=True).clamp_min(1e-6)
-    mel_power = extractor.audio2melspec(normalized.float())
-    mel_db = extractor.amplitude_to_db(mel_power.unsqueeze(1)).squeeze(1)
-    return extractor.normalizer(mel_db)
-
-
 def process_file(detector, file_name: str, baseline_score: float) -> tuple[list[dict], dict]:
-    ## Oceniaj wszystkie 5-sekundowe wycinki danego nagrania, partiami dla oszczędności pamięci.
+    ## Oceniaj wszystkie 5-sekundowe wycinki danego nagrania pojedynczo.
     audio, sample_rate = load_audio(str(DATA / file_name), target_sr=detector.meta.sample_rate)
-    if sample_rate != 16000:
-        raise RuntimeError(f"Expected 16000 Hz for {file_name}; got {sample_rate}")
-
     target_count = detector.meta.max_len_samples
     canonical = canonical_start(audio.numel(), target_count)
     windows = make_windows(audio, target_count, canonical)
@@ -105,14 +92,10 @@ def process_file(detector, file_name: str, baseline_score: float) -> tuple[list[
     logits: list[float] = []
 
     with torch.inference_mode():
-        for offset in range(0, len(windows), BATCH_SIZE):
-            batch_windows = windows[offset : offset + BATCH_SIZE]
-            batch = torch.stack([window for _, window, _ in batch_windows])
-            features = extract_batch_features(detector, batch)
-            output = detector.predict_mel_features(features)
-            batch_logits = output[:, detector.meta.fake_label_idx]
-            logits.extend(batch_logits.tolist())
-            scores.extend(torch.sigmoid(batch_logits).tolist())
+        for _, window, _ in windows:
+            logit = detector(window.unsqueeze(0))[0, detector.meta.fake_label_idx]
+            logits.append(logit.item())
+            scores.append(torch.sigmoid(logit).item())
 
     ## Dokładny wycinek baseline pozwala wykryć rozbieżność w preprocessingu lub modelu.
     canonical_indices = [index for index, (_, _, is_canonical) in enumerate(windows) if is_canonical]

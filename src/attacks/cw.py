@@ -6,7 +6,6 @@ from dataclasses import dataclass
 from typing import Optional
 
 import torch
-import torchattacks
 
 from src.attacks import registry
 from src.domains import AttackDomain, WaveformDomain
@@ -34,16 +33,16 @@ def cw_l2_attack(
     original = x.clone().detach()
     
     ## C&W optymalizuje zmienną `variable`. 
-    ## Dla waveform funkcja tanh zamienia ją na próbki o dozwolonej amplitudzie. Dla mel zmienną są bezpośrednio cechy.
+    ## Dla waveform i mel optymalizujemy bezpośrednio nieograniczone wartości wejścia.
     ## Gradient przechodzi dalej przez model adversarial.
-    variable = domain.to_optimizer_space(original).requires_grad_(True)
+    variable = domain.to_optimizer_space(original).detach().clone().requires_grad_(True)
     optimizer = torch.optim.Adam([variable], lr=lr)
     best_l2 = float("inf")
     best_adversarial = original.clone()
     success = False
 
     for _ in range(steps):
-        adversarial = domain.from_optimizer_space(variable)
+        adversarial = domain.from_optimizer_space(variable).clone()
         logits = model(adversarial)
         distance = domain.distance_l2(original, adversarial)
 
@@ -77,10 +76,3 @@ def cw_l2_attack(
         best_adversarial = domain.from_optimizer_space(variable).detach()
 
     return CWResult(best_adversarial, best_l2, success)
-
-
-def cw_torchattacks(model, x, labels, c, steps, target_label: int) -> torch.Tensor:
-    ## Gotowa implemetacja ataku z TorchAttacks.
-    ## W zakresie [0, 1] suma kwadratów zmian jest czterokrotnie mniejsza niż w [-1, 1], dlatego dzielimy c przez 4.
-    build = lambda m: torchattacks.CW(m, c=c / 4, steps=steps, lr=0.01)
-    return registry.run_torchattacks(build, model, x, labels, target_label)

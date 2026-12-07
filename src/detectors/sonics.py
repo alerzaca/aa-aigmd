@@ -14,6 +14,11 @@ from src.audio import normalize_std
 from src.domains import MelSpectrogramDomain
 
 
+def _check_single_input(value: torch.Tensor, dimensions: int) -> None:
+    if value.ndim != dimensions or value.shape[0] != 1:
+        raise ValueError(f"SONICS expects one input with {dimensions} dimensions")
+
+
 @dataclasses.dataclass
 class SonicsMeta:
     sample_rate: Optional[int] = None
@@ -83,6 +88,7 @@ class SonicsDetector(nn.Module):
 
 
     def forward(self, waveform: torch.Tensor) -> torch.Tensor:
+        _check_single_input(waveform, 2)
         ## Ścieżka dla waveform: model dostaje próbki audio, normalizuje je, wylicza cechy mel i przepuszcza je przez encoder oraz klasyfikator.
         ## Ponieważ operacje tej ścieżki są różniczkowalne, gradient straty może przejść od wyniku klasyfikatora z powrotem aż do próbek audio.
         output = self.model(normalize_std(waveform))
@@ -109,11 +115,13 @@ class SonicsDetector(nn.Module):
 
 
     def extract_mel_features(self, waveform: torch.Tensor) -> torch.Tensor:
+        _check_single_input(waveform, 2)
         ## Zwróć bezpośrednio wynik frontendu: znormalizowane cechy log-mel o kształcie [partia, pasma mel, ramki], czyli zmienną ataku mel.
         return self.model.ft_extractor(normalize_std(waveform))
 
 
     def predict_mel_features(self, features: torch.Tensor) -> torch.Tensor:
+        _check_single_input(features, 3)
         ## Ścieżka ataku mel dostaje gotowe cechy zamiast próbek audio, więc pomija normalizację audio i frontend mel, które są już wykonane.
         ## Gradient jest liczony względem tych cech. 
         ## Użycie forward() byłoby błędne: potraktowałoby wartości cech jak próbki i ponownie liczyło mel.
@@ -137,6 +145,7 @@ class SonicsDetector(nn.Module):
 
 
     def create_mel_domain(self, waveform: torch.Tensor, reconstruction: str = "source_phase") -> tuple[torch.Tensor, MelSpectrogramDomain]:
+        _check_single_input(waveform, 2)
         config = self.model.config
         mel_config = config.melspec
         if mel_config.norm != "mean_std":
@@ -240,9 +249,9 @@ class SonicsDetector(nn.Module):
 
 
         def reconstruct(candidate: torch.Tensor) -> torch.Tensor:
-            ## Zamień zaatakowane cechy na audio, zastosuj wspólne wzmocnienie i ogranicz próbki do [-1, 1]. 
+            ## Zamień zaatakowane cechy na audio i zastosuj wspólne wzmocnienie.
             ## Rekonstrukcja mel jest przybliżona, więc po ponownym przejściu audio przez detektor efekt ataku może być inny niż predykcja na cechach.
-            return (decode(candidate) * peak_scale).clamp(-1.0, 1.0)
+            return decode(candidate) * peak_scale
 
         domain = MelSpectrogramDomain(reconstruct=reconstruct)
         return features, domain

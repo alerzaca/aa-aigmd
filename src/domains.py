@@ -28,26 +28,16 @@ class AttackDomain(Protocol):
 
 @dataclass(frozen=True)
 class WaveformDomain:
-    clip_min: float = -1.0
-    clip_max: float = 1.0
-    tanh_epsilon: float = 1e-6
-
     def project_linf(self, candidate: torch.Tensor, original: torch.Tensor, epsilon: float) -> torch.Tensor:
-        ## Najpierw ogranicz zmianę każdej próbki do +/- epsilon względem czystego audio, potem przytnij amplitudę do [clip_min, clip_max].
+        ## Ogranicz zmianę względem oryginału, nie ograniczając amplitudy sygnału.
         delta = (candidate - original).clamp(-epsilon, epsilon)
-        return (original + delta).clamp(self.clip_min, self.clip_max)
+        return original + delta
 
     def to_optimizer_space(self, value: torch.Tensor) -> torch.Tensor:
-        ## C&W optymalizuje nieograniczone wartości w, a nie bezpośrednio próbki.
-        ## To przekształcenie (atanh) mapuje amplitudy do w, a później (tanh) mapuje je z powrotem do dozwolonego zakresu bez przycinania.
-        ## Dokładne wartości graniczne są odsuwane, bo atanh(+-1) jest nieskończone.
-        scaled = (value - self.clip_min) / (self.clip_max - self.clip_min) * 2 - 1
-        scaled = scaled.clamp(-1 + self.tanh_epsilon, 1 - self.tanh_epsilon)
-        return 0.5 * torch.log((1 + scaled) / (1 - scaled))
+        return value
 
     def from_optimizer_space(self, value: torch.Tensor) -> torch.Tensor:
-        ## Zamień nieograniczoną zmienną C&W na próbki w zakresie [clip_min, clip_max].
-        return (self.clip_min + (self.clip_max - self.clip_min) * (torch.tanh(value) + 1) / 2)
+        return value
 
     def distance_l2(self, original: torch.Tensor, candidate: torch.Tensor) -> torch.Tensor:
         ## Zwróć sumę kwadratów zmian osobno dla każdego elementu partii, bez pierwiastka i uśredniania.

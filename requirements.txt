@@ -9,6 +9,6 @@ matplotlib>=3.7
 pystoi>=0.3.3
 huggingface_hub>=0.20
 tqdm>=4.65
-torchattacks>=3.5
+#torchattacks>=3.5
 
 #tensorflow>=2.16

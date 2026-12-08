@@ -20,6 +20,7 @@ def pgd_attack(
     steps: int = 20,
     target_label: int = 0,
     domain: Optional[AttackDomain] = None,
+    step_callback: Optional[registry.StepCallback] = None,
 ) -> torch.Tensor:
     ## X = zmienna ataku: próbki waveform albo cechy mel.
     domain = domain or WaveformDomain()
@@ -33,13 +34,15 @@ def pgd_attack(
         epsilon,
     )
 
-    for _ in range(steps):
+    for step in range(1, steps + 1):
         ## Odłącz poprzedni krok, żeby graf obliczeń nie rósł z każdą iteracją.
         ## Gradient tej iteracji wyznacza wpływ bieżącego wejścia na stratę.
         adversarial = adversarial.detach().requires_grad_(True)
         logits = model(adversarial)
         target = torch.full_like(true_label, target_label)
         loss = F.cross_entropy(logits, target)
+        if step_callback is not None:
+            registry.record_step(step_callback, step, logits, loss, adversarial, original, target_label)
         gradient = torch.autograd.grad(loss, adversarial)[0]
 
         ## Zmniejsz stratę krokiem wzdłuż gradientu, a potem ogranicz zmianę względem czystego wejścia, by nie przekroczyć łącznego budżetu epsilon.

@@ -16,6 +16,10 @@ from src.detectors.registry import DETECTOR_REGISTRY, load_detector
 from src.experiment import run_attack_sweep, run_baseline
 
 DEFAULT_DATA_DIR = Path(__file__).resolve().parents[1] / "data"
+DEFAULT_EPSILON = {
+    "waveform": (0.005, 0.001, 0.01),
+    "mel":      (0.02, 0.05, 0.1),
+}
 
 
 def _add_detector_arguments(parser: argparse.ArgumentParser) -> None:
@@ -147,20 +151,25 @@ def _run_attack(args) -> None:
     meta = detector.meta
     device = _device()
     detector.to(device)
+    data_dir = args.data_dir
+    input_dir = data_dir
     files = sorted(
         p
-        for p in (args.data_dir / "fake" / args.source).rglob("*")
+        for p in input_dir.rglob("*")
         if p.suffix.lower() in {".mp3", ".wav"}
     )
     if not files:
-        raise FileNotFoundError(f"No fake audio files found in {args.data_dir / 'fake'}")
+        raise FileNotFoundError(f"No fake audio files found in {input_dir}")
 
     ## Epsilon, C&W c and noise SNR are different quantities, not one shared scale.
     budget_name = ATTACK_REGISTRY[args.attack].budget_name
+    epsilon = args.epsilon
+    if epsilon is None:
+        epsilon = list(DEFAULT_EPSILON[args.representation])
     budgets = (
         args.snr_db
         if budget_name == "snr_db_target"
-        else [args.c] if budget_name == "c" else args.epsilon
+        else [args.c] if budget_name == "c" else epsilon
     )
     ## Atakujemy pliki fake, kierując detektor zawsze na klasę real.
     target = meta.real_label_idx if meta.real_label_idx is not None else 0
@@ -168,7 +177,7 @@ def _run_attack(args) -> None:
         detector,
         meta,
         files,
-        args.data_dir,
+        data_dir,
         args.attack,
         budgets,
         args.results_dir,
@@ -204,7 +213,7 @@ def build_parser() -> argparse.ArgumentParser:
     _add_detector_arguments(baseline_parser)
     baseline_parser.add_argument("--representation", choices=("waveform", "mel"), default="waveform")
     baseline_parser.add_argument("--reconstruction", choices=("source_phase", "griffin_lim"), default="source_phase", help="Mel to waveform reconstruction")
-    baseline_parser.add_argument("--data-dir", type=Path, default=DEFAULT_DATA_DIR)
+    baseline_parser.add_argument("--data-dir", type=Path, default=DEFAULT_DATA_DIR, help="Data directory containing real and fake subdirs")
     baseline_parser.add_argument("--results-dir", type=Path, required=True)
     baseline_parser.set_defaults(handler=_run_baseline)
 
@@ -213,13 +222,12 @@ def build_parser() -> argparse.ArgumentParser:
     attack_parser.add_argument("--representation", choices=("waveform", "mel"), default="waveform", help="Perturb waveform or mel features")
     attack_parser.add_argument("--attack", choices=tuple(ATTACK_REGISTRY), required=True)
     attack_parser.add_argument("--reconstruction", choices=("source_phase", "griffin_lim"), default="source_phase", help="Mel to waveform reconstruction (mel representation only)",)
-    attack_parser.add_argument("--epsilon", type=float, nargs="+", default=[0.005])
+    attack_parser.add_argument("--epsilon", type=float, nargs="+", help="FGSM/PGD budgets")
     attack_parser.add_argument("--alpha", type=float, default=0.001, help="PGD step size")
     attack_parser.add_argument("--steps", type=int, default=20)
     attack_parser.add_argument("--c", type=float, default=1.0, help="C&W classification-margin weight")
     attack_parser.add_argument("--snr-db", type=float, nargs="+", default=[20.0])
-    attack_parser.add_argument("--data-dir", type=Path, default=DEFAULT_DATA_DIR)
-    attack_parser.add_argument("--source", default="", help="Subfolder of data/fake to attack (e.g. sonics, echoes); default: all",)
+    attack_parser.add_argument("--data-dir", type=Path, default=DEFAULT_DATA_DIR / "fake", help="Fake audio directory to attack")
     attack_parser.add_argument("--results-dir", type=Path, required=True)
     attack_parser.set_defaults(handler=_run_attack)
     return parser

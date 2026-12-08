@@ -10,7 +10,6 @@ from typing import TYPE_CHECKING, Optional, Protocol
 import torch
 
 from src.detectors.deezer import DeezerDetector
-from src.detectors.deezer import DeezerDetector
 from src.detectors.lofcz import LofczDetector
 
 if TYPE_CHECKING:

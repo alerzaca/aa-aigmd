@@ -26,10 +26,9 @@ class AttackDomain(Protocol):
     def to_waveform(self, value: torch.Tensor) -> torch.Tensor: ...
 
 
-@dataclass(frozen=True)
-class WaveformDomain:
+class _DirectAttackDomain:
     def project_linf(self, candidate: torch.Tensor, original: torch.Tensor, epsilon: float) -> torch.Tensor:
-        ## Ogranicz zmianę względem oryginału, nie ograniczając amplitudy sygnału.
+        ## Ogranicz zmianę każdej składowej, nie ograniczając wartości wejścia.
         delta = (candidate - original).clamp(-epsilon, epsilon)
         return original + delta
 
@@ -43,32 +42,17 @@ class WaveformDomain:
         ## Zwróć sumę kwadratów zmian osobno dla każdego elementu partii, bez pierwiastka i uśredniania.
         return ((candidate - original) ** 2).flatten(1).sum(dim=1)
 
+
+@dataclass(frozen=True)
+class WaveformDomain(_DirectAttackDomain):
     def to_waveform(self, value: torch.Tensor) -> torch.Tensor:
-        ## Próbki są już audio, więc nie wymagają konwersji.
         return value
 
 
 @dataclass(frozen=True)
-class MelSpectrogramDomain:
-    ## W tej domenie atak zmienia znormalizowane cechy log-mel, a nie amplitudy próbek audio. 
-    ## Nie przycinamy ich do [-1, 1], a epsilon jest w jednostkach cech.
+class MelSpectrogramDomain(_DirectAttackDomain):
+    ## Epsilon dotyczy znormalizowanych cech log-mel, nie amplitud próbek.
     reconstruct: Callable[[torch.Tensor], torch.Tensor]
-
-    def project_linf(self, candidate: torch.Tensor, original: torch.Tensor, epsilon: float) -> torch.Tensor:
-        ## Ogranicz zmianę każdej wartości cechy do +/- epsilon względem czystych cech.
-        return original + (candidate - original).clamp(-epsilon, epsilon)
-
-    def to_optimizer_space(self, value: torch.Tensor) -> torch.Tensor:
-        ## C&W optymalizuje cechy mel bezpośrednio, bez dodatkowego przekształcenia tanh.
-        return value
-
-    def from_optimizer_space(self, value: torch.Tensor) -> torch.Tensor:
-        ## Cechy mel są optymalizowane bezpośrednio, więc nie ma konwersji.
-        return value
-
-    def distance_l2(self, original: torch.Tensor, candidate: torch.Tensor) -> torch.Tensor:
-        ## Mierz zmianę cech mel sumą kwadratów, osobno dla każdego nagrania.
-        return ((candidate - original) ** 2).flatten(1).sum(dim=1)
 
     def to_waveform(self, value: torch.Tensor) -> torch.Tensor:
         ## Zamień zaatakowane cechy na audio do końcowej oceny.

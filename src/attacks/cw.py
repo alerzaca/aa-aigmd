@@ -27,6 +27,7 @@ def cw_l2_attack(
     steps: int = 500,
     lr: float = 0.01,
     domain: Optional[AttackDomain] = None,
+    step_callback: Optional[registry.StepCallback] = None,
 ) -> CWResult:
     ## X = zmienna ataku: próbki waveform albo cechy mel.
     domain = domain or WaveformDomain()
@@ -41,7 +42,7 @@ def cw_l2_attack(
     best_adversarial = original.clone()
     success = False
 
-    for _ in range(steps):
+    for step in range(1, steps + 1):
         adversarial = domain.from_optimizer_space(variable).clone()
         logits = model(adversarial)
         distance = domain.distance_l2(original, adversarial)
@@ -55,6 +56,8 @@ def cw_l2_attack(
 
         ## c określa kompromis między małą zmianą wejścia a osiągnięciem celu. W tej implementacji c jest stałe.
         loss = (distance + c * margin).sum()
+        if step_callback is not None:
+            registry.record_step(step_callback, step, logits, loss, adversarial, original, target_label)
         optimizer.zero_grad()
 
         ## Oblicza gradient sumy wielkości zmiany i marginesu klasyfikacji względem `variable`; Adam aktualizuje tę zmienną.

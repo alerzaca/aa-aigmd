@@ -6,16 +6,19 @@ import csv
 import hashlib
 import json
 import math
+import os
 import sys
-from dataclasses import dataclass
+import tempfile
+from dataclasses import asdict, dataclass, fields
 from datetime import datetime
 from pathlib import Path
 
+import numpy as np
 import pandas as pd
 import soundfile as sf
 import torch
 
-from src.attacks.registry import ATTACK_REGISTRY
+from src.attacks.registry import ATTACK_REGISTRY, AttackStep
 from src.audio import load_audio
 from src.detectors.registry import Detector, DetectorMetadata
 from src.domains import WaveformDomain
@@ -42,11 +45,57 @@ ATTACK_COLUMNS = [
     "budget",
     "audio",
     "p_fake_after",
+    "clean_logit",
+    "adversarial_logit",
     "snr_db",
     "linf",
     "stoi",
     "pesq",
+    "seed",
 ]
+TRAJECTORY_COLUMNS = [field.name for field in fields(AttackStep)]
+
+
+def _trajectory_path(output_dir: Path, relative_path: Path, budget: float) -> Path:
+    return output_dir / "trajectory" / relative_path.parent / f"{relative_path.name}_{budget}.csv"
+
+
+def _write_trajectory(path: Path, trajectory: list[AttackStep], steps: int) -> None:
+    if [row.step for row in trajectory] != list(range(1, steps + 1)):
+        raise ValueError(f"Incomplete attack trajectory for {path}")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary_path = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w", newline="", encoding="utf-8", dir=path.parent, delete=False
+        ) as file:
+            temporary_path = Path(file.name)
+            writer = csv.DictWriter(file, fieldnames=TRAJECTORY_COLUMNS)
+            writer.writeheader()
+            writer.writerows(asdict(row) for row in trajectory)
+        os.replace(temporary_path, path)
+    finally:
+        if temporary_path is not None and temporary_path.exists():
+            temporary_path.unlink()
+
+
+def _check_trajectory(path: Path, steps: int) -> None:
+    if not path.exists():
+        raise ValueError(f"Missing trajectory for completed attack: {path}")
+    with path.open(newline="", encoding="utf-8") as file:
+        reader = csv.DictReader(file)
+        if reader.fieldnames != TRAJECTORY_COLUMNS:
+            raise ValueError(f"Invalid trajectory columns: {path}")
+        rows = list(reader)
+    if len(rows) != steps:
+        raise ValueError(f"Incomplete trajectory for completed attack: {path}")
+    for step, row in enumerate(rows, start=1):
+        if (
+            row.get("step") != str(step)
+            or row.get("target_reached") not in {"True", "False"}
+            or any(not _is_number(row.get(column)) for column in TRAJECTORY_COLUMNS[1:-1])
+        ):
+            raise ValueError(f"Invalid trajectory at step {step}: {path}")
 
 
 def _ensure_csv(path: Path, columns: list[str]) -> None:
@@ -90,6 +139,66 @@ def _is_number(value: str | None) -> bool:
 def _input_manifest(files: list[Path], data_dir: Path) -> str:
     names = sorted(path.relative_to(data_dir).as_posix() for path in files)
     return hashlib.sha256("\0".join(names).encode("utf-8")).hexdigest()
+
+
+def _baseline_detected_files(
+    files: list[Path], data_dir: Path, baseline_path: Path
+) -> list[Path]:
+    baseline = pd.read_csv(baseline_path)
+    required = {"file", "p_fake"}
+    if not required.issubset(baseline.columns):
+        raise ValueError(
+            f"Expected baseline columns {required}, got {list(baseline.columns)}"
+        )
+    if baseline["file"].isna().any() or baseline["file"].duplicated().any():
+        raise ValueError(
+            f"Baseline file paths must be present and unique: {baseline_path}"
+        )
+
+    scores: dict[str, float] = {}
+    invalid_rows: list[str] = []
+    for row in baseline.itertuples(index=False):
+        file_name = str(getattr(row, "file"))
+        raw_score = getattr(row, "p_fake")
+        if not _is_number(str(raw_score)):
+            invalid_rows.append(file_name)
+            continue
+        score = float(raw_score)
+        if not 0.0 <= score <= 1.0:
+            invalid_rows.append(file_name)
+            continue
+        scores[file_name] = score
+    if invalid_rows:
+        raise ValueError(
+            f"Baseline contains invalid p_fake values for: {invalid_rows[:5]}"
+        )
+
+    selected: list[Path] = []
+    missing_count = 0
+    below_threshold_count = 0
+    for path in files:
+        relative_path = path.relative_to(data_dir).as_posix()
+        score = scores.get(relative_path)
+        if score is None:
+            missing_count += 1
+        elif score > 0.5:
+            selected.append(path)
+        else:
+            below_threshold_count += 1
+
+    print(
+        f"Attack input selection: {len(files)} candidates; {len(selected)} "
+        f"baseline-detected (P(fake) > 0.5); {below_threshold_count} at or "
+        f"below threshold; {missing_count} missing from baseline.",
+        flush=True,
+    )
+    if missing_count:
+        print(
+            "WARNING: candidates without a baseline row will not be attacked.",
+            file=sys.stderr,
+            flush=True,
+        )
+    return selected
 
 
 def _ensure_config(
@@ -315,12 +424,20 @@ def run_attack_sweep(
     ## Przygotowanie przebiegów: sprawdzenie trybu, ścieżki wyniku i wejściowych plików.
     _check_representation(detector, representation)
     attack_entry = ATTACK_REGISTRY[attack]
+    record_trajectory = attack in {"pgd", "cw"}
+    if record_trajectory and steps < 1:
+        raise ValueError("PGD and C&W require at least one step")
     if representation == "mel" and attack_entry.waveform_only:
         raise ValueError(f"Attack {attack!r} is defined in waveform space only")
     representation_dir = results_dir / representation
 
     if not (representation_dir / "baseline.csv").exists():
         raise FileNotFoundError(f"Run `baseline --representation {representation}` with this --results-dir first")
+    files = _baseline_detected_files(
+        files,
+        data_dir,
+        representation_dir / "baseline.csv",
+    )
     output_dir = representation_dir / attack
     metrics_path = output_dir / "metrics.csv"
     attack_columns = ATTACK_COLUMNS.copy()
@@ -343,12 +460,21 @@ def run_attack_sweep(
         "input_manifest": _input_manifest(files, data_dir),
         "sample_rate": meta.sample_rate,
         "fake_label_idx": meta.fake_label_idx,
+        "p_fake_calculation": "softmax_over_classes_v1",
     }
     checkpoint = getattr(meta, "checkpoint", None)
     if checkpoint is not None:
         config["checkpoint"] = checkpoint
+    if record_trajectory:
+        config["trajectory_format"] = "pre_update_v1"
+    config_path = output_dir / "config.json"
+    if metrics_path.exists() and not config_path.exists():
+        raise ValueError(
+            f"Cannot resume {metrics_path} without a configuration recording "
+            "the probability calculation. Use a new results directory."
+        )
     _ensure_config(
-        output_dir / "config.json",
+        config_path,
         config,
         (
             "detector",
@@ -365,7 +491,8 @@ def run_attack_sweep(
             "input_manifest",
             "sample_rate",
             "fake_label_idx",
-        ),
+            "p_fake_calculation",
+        ) + (("trajectory_format",) if record_trajectory else ()),
         metrics_path,
     )
 
@@ -408,6 +535,10 @@ def run_attack_sweep(
                 or key in completed_attempts
             ):
                 continue
+            if record_trajectory:
+                _check_trajectory(
+                    _trajectory_path(output_dir, Path(relative_path), budget_number), steps
+                )
             completed_attempts.add(key)
             p_fake_sums[budget_number] += float(p_fake_value)
             p_fake_counts[budget_number] += 1
@@ -415,11 +546,17 @@ def run_attack_sweep(
     successful_count = len(completed_attempts)
     error_count = 0
 
-    ## Zewnętrzna pętla porównuje budżety, a wewnętrzna przetwarza po jednym pliku.
-    ## Atakujemy wszystkie przekazane nagrania fake.
+    ## Seed do powtórzenia (szczególnie dla PGD/C&W które używają losową inicjalizację)
+    seed_value = hash((attack, tuple(budgets), len(files))) % (2**31)
+
+    ## Zewnętrzna pętla porównuje budżety, a wewnętrzna przetwarza po jednym wykrytym fake.
     for budget in budgets:
         for index, path in enumerate(files, start=1):
             rel = path.relative_to(data_dir)
+            ## Ustawić seed dla powtórzalności
+            torch.manual_seed(seed_value)
+            if torch.cuda.is_available():
+                torch.cuda.manual_seed(seed_value)
             key = (rel.as_posix(), budget)
             if key in completed_attempts:
                 print(f"[{attack} {budget}] [{index}/{len(files)}] Skipping completed {rel.as_posix()}", flush=True)
@@ -448,6 +585,8 @@ def run_attack_sweep(
 
                 ## Atak zwraca zaburzoną reprezentację: próbki w trybie waveform, komórki cech w trybie mel.
                 ## Jawne nazwy pokazują, co dostaje implementacja ataku.
+                trajectory: list[AttackStep] = []
+                attack_options = {"step_callback": trajectory.append} if record_trajectory else {}
                 adversarial = attack_entry.run(
                     model=attack_model,
                     x=original_representation,
@@ -457,6 +596,7 @@ def run_attack_sweep(
                     alpha=alpha,
                     steps=steps,
                     domain=domain,
+                    **attack_options,
                 )
 
                 ## Dopiero teraz zamieniamy wynik na audio.
@@ -466,11 +606,15 @@ def run_attack_sweep(
                 ## W trybie mel zapisujemy też wynik klasyfikatora cech, by pokazać różnicę.
                 ## Predykcje są liczone na tensorach w pamięci, przed kwantyzacją WAV.
                 with torch.no_grad():
-                    p_fake_after = (
-                        detector(adversarial_waveform)
-                        .softmax(-1)[0, fake_label]
-                        .item()
-                    )
+                    ## Clean audio logity
+                    clean_logits = detector(original_waveform).squeeze(0)
+                    clean_logit = clean_logits[fake_label].item()
+
+                    ## Adversarial audio logity
+                    adversarial_logits = detector(adversarial_waveform).squeeze(0)
+                    p_fake_after = adversarial_logits.softmax(-1)[fake_label].item()
+                    adversarial_logit = adversarial_logits[fake_label].item()
+
                     feature_p_fake_after = (
                         attack_model(adversarial).softmax(-1)[0, fake_label].item()
                         if representation == "mel"
@@ -479,19 +623,42 @@ def run_attack_sweep(
 
                 ## Metryki jakości do clean_output: waveformu wejściowego albo rekonstrukcji dla ataku mel.
                 output_path = audio_dir / rel.parent / f"{rel.stem}_{budget}.wav"
+
                 row = {
                     "file": rel.as_posix(),
                     "budget": budget,
                     "audio": output_path.relative_to(results_dir).as_posix(),
                     "p_fake_after": p_fake_after,
+                    "clean_logit": clean_logit,
+                    "adversarial_logit": adversarial_logit,
                     "snr_db": snr_db(clean_output[0], adversarial_waveform[0]),
                     "linf": linf_norm(clean_output[0], adversarial_waveform[0]),
                     "stoi": try_stoi(clean_output[0], adversarial_waveform[0], sample_rate),
                     "pesq": try_pesq(clean_output[0], adversarial_waveform[0], sample_rate),
+                    "seed": seed_value,
                 }
                 if representation == "mel":
                     row["feature_p_fake_after"] = feature_p_fake_after
                     row["feature_linf"] = linf_norm(original_representation[0], adversarial[0])
+
+                    ## Zapis mel cech i logitów do npz (WEWNĄTRZ output_dir, nie representation_dir!)
+                    features_dir = output_dir / "features"
+                    features_dir.mkdir(parents=True, exist_ok=True)
+                    features_path = features_dir / f"{rel.stem}_{budget}.npz"
+
+                    with torch.no_grad():
+                        clean_mel_logit = attack_model(original_representation).squeeze(0)[fake_label].item()
+                        adversarial_mel_logit = attack_model(adversarial).squeeze(0)[fake_label].item()
+
+                    np.savez(
+                        str(features_path),
+                        clean_mel=original_representation[0].detach().cpu().numpy(),
+                        adversarial_mel=adversarial[0].detach().cpu().numpy(),
+                        clean_logit_mel=float(clean_mel_logit),
+                        adversarial_logit_mel=float(adversarial_mel_logit),
+                        clean_logit_audio=float(clean_logit),
+                        adversarial_logit_audio=float(adversarial_logit),
+                    )
 
                 ## Zapis wyników
                 clean_path = representation_dir / "clean" / rel.with_suffix(".wav")
@@ -510,6 +677,8 @@ def run_attack_sweep(
                     sample_rate,
                     subtype="FLOAT",
                 )
+                if record_trajectory:
+                    _write_trajectory(_trajectory_path(output_dir, rel, budget), trajectory, steps)
                 _append_csv_row(metrics_path, row, attack_columns)
                 completed_attempts.add(key)
                 successful_count += 1
